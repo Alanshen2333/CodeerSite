@@ -27,6 +27,12 @@ class Comment(db.Model):
         nullable=False,
     )
 
+    __table_args__ = (
+        db.Index(
+            "ix_comments_target_created", target_type, target_id, created_at.asc()
+        ),
+    )
+
     user = db.relationship("User", backref="comments")
 
     def to_dict(self):

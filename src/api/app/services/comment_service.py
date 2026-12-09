@@ -1,4 +1,5 @@
 from typing import Optional
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from app.models.comment import Comment
 from app.models.question import Question
@@ -88,7 +89,8 @@ class CommentService:
     ):
         """Get paginated comments for a target."""
         return (
-            Comment.query.filter_by(target_type=target_type, target_id=target_id)
+            Comment.query.options(selectinload(Comment.user))
+            .filter_by(target_type=target_type, target_id=target_id)
             .order_by(Comment.created_at.asc())
             .paginate(page=page, per_page=per_page, error_out=False)
         )

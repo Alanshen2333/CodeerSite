@@ -1,14 +1,12 @@
 import uuid
 from datetime import datetime, timezone
+from sqlalchemy.orm import deferred
 from app.extensions import db, bcrypt
 from app.utils.crypto import encrypt_token
 
 
 class User(db.Model):
     __tablename__ = "users"
-    __table_args__ = (
-        db.CheckConstraint("reputation >= 0", name="ck_users_reputation_nonnegative"),
-    )
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     username = db.Column(db.String(50), unique=True, nullable=False, index=True)
@@ -16,7 +14,7 @@ class User(db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     display_name = db.Column(db.String(100), nullable=True)
     avatar_url = db.Column(db.String(500), nullable=True)
-    avatar_blob = db.Column(db.LargeBinary, nullable=True)
+    avatar_blob = deferred(db.Column(db.LargeBinary, nullable=True))
     avatar_mime_type = db.Column(db.String(32), nullable=True)
     avatar_updated_at = db.Column(db.DateTime(timezone=True), nullable=True)
     bio = db.Column(db.Text, nullable=True)
@@ -43,6 +41,11 @@ class User(db.Model):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
+    )
+
+    __table_args__ = (
+        db.CheckConstraint("reputation >= 0", name="ck_users_reputation_nonnegative"),
+        db.Index("ix_users_active_reputation", is_active, reputation.desc()),
     )
 
     # Relationships (lazy-loaded, added later as models are built)
@@ -72,7 +75,7 @@ class User(db.Model):
 
     def get_avatar_url(self):
         """返回指向头像 API 的动态 URL；若未上传过头像则回退 avatar_url 字段。"""
-        if self.avatar_blob and self.avatar_mime_type:
+        if self.avatar_mime_type:
             ts = ""
             if self.avatar_updated_at:
                 ts = f"?t={self.avatar_updated_at.timestamp()}"

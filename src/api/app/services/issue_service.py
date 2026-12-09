@@ -1,6 +1,7 @@
 from typing import Optional
 import mistune
-from sqlalchemy import select
+from sqlalchemy import func, select
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from app.models.issue import Issue, TimeEntry
 from app.models.project import Project
@@ -150,12 +151,22 @@ class IssueService:
     def get_issue(
         issue_id: str = None, project_id: str = None, issue_number: int = None
     ) -> Optional[Issue]:
+        load_opts = (
+            selectinload(Issue.author),
+            selectinload(Issue.assignee),
+            selectinload(Issue.milestone),
+            selectinload(Issue.tags),
+        )
         if issue_id:
-            return db.session.get(Issue, issue_id)
+            return (
+                Issue.query.options(*load_opts).filter_by(id=issue_id).first()
+            )
         if project_id and issue_number:
-            return Issue.query.filter_by(
-                project_id=project_id, issue_number=issue_number
-            ).first()
+            return (
+                Issue.query.options(*load_opts)
+                .filter_by(project_id=project_id, issue_number=issue_number)
+                .first()
+            )
         return None
 
     @staticmethod
@@ -170,7 +181,12 @@ class IssueService:
         tag_id: str = None,
         sort: str = "newest",
     ):
-        query = Issue.query.filter_by(project_id=project_id)
+        query = Issue.query.options(
+            selectinload(Issue.author),
+            selectinload(Issue.assignee),
+            selectinload(Issue.milestone),
+            selectinload(Issue.tags),
+        ).filter_by(project_id=project_id)
 
         if status:
             query = query.filter_by(status=status)
@@ -200,12 +216,17 @@ class IssueService:
 
     @staticmethod
     def get_issue_stats(project_id: str) -> dict:
-        """Get issue counts by status."""
-        open_count = Issue.query.filter_by(project_id=project_id, status="open").count()
-        in_progress = Issue.query.filter_by(
-            project_id=project_id, status="in_progress"
-        ).count()
-        closed = Issue.query.filter_by(project_id=project_id, status="closed").count()
+        """Get issue counts by status in a single GROUP BY query."""
+        rows = (
+            db.session.query(Issue.status, func.count(Issue.id))
+            .filter_by(project_id=project_id)
+            .group_by(Issue.status)
+            .all()
+        )
+        counts = dict(rows)
+        open_count = counts.get("open", 0)
+        in_progress = counts.get("in_progress", 0)
+        closed = counts.get("closed", 0)
         return {
             "open": open_count,
             "in_progress": in_progress,

@@ -88,13 +88,18 @@ class BadgeService:
         return tier
 
     @staticmethod
-    def get_user_achievements(user: User) -> list[dict]:
+    def get_user_achievements(user: User, stats: dict | None = None) -> list[dict]:
         """Get unlocked achievements for a user based on their stats."""
-        question_count = Question.query.filter_by(author_id=user.id).count()
-        answer_count = Answer.query.filter_by(author_id=user.id).count()
-        accepted_count = Answer.query.filter_by(
-            author_id=user.id, is_accepted=True
-        ).count()
+        if stats is not None:
+            question_count = stats.get("question_count", 0)
+            answer_count = stats.get("answer_count", 0)
+            accepted_count = stats.get("accepted_count", 0)
+        else:
+            question_count = Question.query.filter_by(author_id=user.id).count()
+            answer_count = Answer.query.filter_by(author_id=user.id).count()
+            accepted_count = Answer.query.filter_by(
+                author_id=user.id, is_accepted=True
+            ).count()
 
         unlocked = []
         for ach in ACHIEVEMENTS:

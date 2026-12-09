@@ -1,5 +1,7 @@
 from typing import Optional, List
+from sqlalchemy.orm import selectinload
 from app.extensions import db
+from app.models.issue import Issue
 from app.models.kanban_column import KanbanColumn
 from app.models.kanban_card import KanbanCard
 
@@ -46,6 +48,31 @@ class KanbanService:
             .order_by(KanbanColumn.position.asc())
             .all()
         )
+
+    @staticmethod
+    def get_columns_with_cards(
+        project_id: str,
+    ) -> list[tuple[KanbanColumn, list[KanbanCard]]]:
+        """一次性查询项目看板列与卡片并级联预加载关联 Issue，消除 N+1。"""
+        columns = KanbanService.get_columns(project_id)
+        if not columns:
+            return []
+        col_ids = [c.id for c in columns]
+        cards = (
+            KanbanCard.query.options(
+                selectinload(KanbanCard.issue).selectinload(Issue.author),
+                selectinload(KanbanCard.issue).selectinload(Issue.assignee),
+                selectinload(KanbanCard.issue).selectinload(Issue.milestone),
+                selectinload(KanbanCard.issue).selectinload(Issue.tags),
+            )
+            .filter(KanbanCard.column_id.in_(col_ids))
+            .order_by(KanbanCard.position.asc())
+            .all()
+        )
+        cards_by_col: dict[str, list[KanbanCard]] = {cid: [] for cid in col_ids}
+        for card in cards:
+            cards_by_col[card.column_id].append(card)
+        return [(c, cards_by_col[c.id]) for c in columns]
 
     @staticmethod
     def reorder_columns(project_id: str, column_ids: List[str]):

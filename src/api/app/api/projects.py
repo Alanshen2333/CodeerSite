@@ -21,14 +21,19 @@ def list_projects():
         page=page, per_page=per_page, sort=sort, visibility=visibility
     )
     user = get_current_user()  # optional=True：未登录为 None
+    project_ids = [p.id for p in result.items]
     starred_ids = (
-        ProjectService.get_starred_project_ids(user.id, [p.id for p in result.items])
+        ProjectService.get_starred_project_ids(user.id, project_ids)
         if user
         else set()
     )
+    members_counts, issues_counts = ProjectService.get_projects_counts(project_ids)
     projects = []
     for p in result.items:
-        d = p.to_dict()
+        d = p.to_dict(
+            members_count=members_counts.get(p.id, 0),
+            issues_count=issues_counts.get(p.id, 0),
+        )
         d["starred"] = p.id in starred_ids
         projects.append(d)
     return jsonify(

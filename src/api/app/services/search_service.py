@@ -108,43 +108,54 @@ class SearchService:
         empty = {"items": [], "total": 0, "page": page, "pages": 0}
 
         try:
-            query = SearchDocument.query
+            base_query = db.session.query(SearchDocument)
 
             # source_type 筛选（仅限已知类型，非法值忽略）
             if source_type and source_type in SearchService.INDEXED_TYPES:
-                query = query.filter(SearchDocument.source_type == source_type)
+                base_query = base_query.filter(
+                    SearchDocument.source_type == source_type
+                )
 
             if q:
                 q_clean = q.strip()
                 escaped = SearchService._escape_ilike(q_clean)
+                tsq = func.plainto_tsquery(_SIMPLE_CFG, q_clean)
 
                 # 匹配条件：tsvector 全文搜索 OR ILIKE 中文子串兜底
                 condition = or_(
-                    SearchDocument.search_vector.op("@@")(
-                        func.plainto_tsquery(_SIMPLE_CFG, q_clean)
-                    ),
+                    SearchDocument.search_vector.op("@@")(tsq),
                     SearchDocument.title.ilike(f"%{escaped}%", escape="\\"),
                     SearchDocument.body_text.ilike(f"%{escaped}%", escape="\\"),
                 )
-                query = query.filter(condition)
+                base_query = base_query.filter(condition)
 
                 # 排序：ts_rank_cd + similarity * 0.3 DESC（让纯中文命中也有相关度），再 created_at DESC
-                query = query.order_by(
+                ordered_query = base_query.order_by(
                     (
-                        func.ts_rank_cd(
-                            SearchDocument.search_vector,
-                            func.plainto_tsquery(_SIMPLE_CFG, q_clean),
-                        )
+                        func.ts_rank_cd(SearchDocument.search_vector, tsq)
                         + func.similarity(SearchDocument.title, q_clean) * 0.3
                     ).desc(),
                     SearchDocument.created_at.desc(),
                 )
             else:
                 # 无关键词：按创建时间倒序
-                query = query.order_by(SearchDocument.created_at.desc())
+                ordered_query = base_query.order_by(SearchDocument.created_at.desc())
 
-            total = query.count()
-            rows = query.offset((page - 1) * per_page).limit(per_page).all()
+            # 单查询窗口函数同时获取当前页行与精确总数，避免全表过滤与打分执行两次
+            rows_with_total = (
+                ordered_query.add_columns(func.count().over().label("_total"))
+                .offset((page - 1) * per_page)
+                .limit(per_page)
+                .all()
+            )
+            rows = [r[0] for r in rows_with_total]
+            if rows_with_total:
+                total = rows_with_total[0][1]
+            elif page > 1:
+                # 越界页无行返回时，仅对无排序条件的过滤查询补查总数
+                total = base_query.count()
+            else:
+                total = 0
 
             items = [
                 {

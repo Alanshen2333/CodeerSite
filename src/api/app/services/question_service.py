@@ -1,5 +1,6 @@
 from typing import List, Optional, Tuple
 import mistune
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from app.models.question import Question
 from app.models.tag import Tag
@@ -67,7 +68,13 @@ class QuestionService:
 
     @staticmethod
     def get_question(question_id: str) -> Optional[Question]:
-        return db.session.get(Question, question_id)
+        return (
+            Question.query.options(
+                selectinload(Question.author), selectinload(Question.tags)
+            )
+            .filter_by(id=question_id)
+            .first()
+        )
 
     @staticmethod
     def delete_question(question: Question):
@@ -92,7 +99,9 @@ class QuestionService:
         sort: newest | popular | unanswered
         filter_type: all | closed | pinned
         """
-        query = Question.query
+        query = Question.query.options(
+            selectinload(Question.author), selectinload(Question.tags)
+        )
 
         # Filter by tag
         if tag_slug:

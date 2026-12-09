@@ -1,5 +1,6 @@
 from flask import Blueprint, jsonify, request, send_file, abort
 from io import BytesIO
+from sqlalchemy.orm import selectinload, undefer
 from app.extensions import db
 from app.models.user import User
 from app.models.question import Question
@@ -35,7 +36,7 @@ def get_user(username):
         return jsonify(error="Not Found", message="User not found."), 404
 
     stats = UserService.get_user_stats(user.id)
-    achievements = BadgeService.get_user_achievements(user)
+    achievements = BadgeService.get_user_achievements(user, stats=stats)
     next_tier = BadgeService.get_next_tier(user)
     awarded_badges = BadgeService.get_user_awarded_badges(user.id)
     return jsonify(
@@ -59,7 +60,10 @@ def get_user_questions(username):
     per_page = min(per_page, 50)
 
     result = (
-        Question.query.filter_by(author_id=user.id)
+        Question.query.options(
+            selectinload(Question.author), selectinload(Question.tags)
+        )
+        .filter_by(author_id=user.id)
         .order_by(Question.created_at.desc())
         .paginate(page=page, per_page=per_page, error_out=False)
     )
@@ -83,7 +87,8 @@ def get_user_answers(username):
     per_page = min(per_page, 50)
 
     result = (
-        Answer.query.filter_by(author_id=user.id)
+        Answer.query.options(selectinload(Answer.author))
+        .filter_by(author_id=user.id)
         .order_by(Answer.created_at.desc())
         .paginate(page=page, per_page=per_page, error_out=False)
     )
@@ -109,7 +114,12 @@ def get_user_badges(username):
 @users_bp.route("/avatar/<user_id>", methods=["GET"])
 def get_user_avatar(user_id):
     """公开：返回用户头像二进制。"""
-    user = db.session.get(User, user_id)
+    user = (
+        db.session.query(User)
+        .options(undefer(User.avatar_blob))
+        .filter(User.id == user_id)
+        .first()
+    )
     if user is None or not user.avatar_blob or not user.avatar_mime_type:
         abort(404)
 

@@ -22,17 +22,6 @@ question_tags = db.Table(
 
 class Question(db.Model):
     __tablename__ = "questions"
-    __table_args__ = (
-        db.CheckConstraint(
-            "vote_count >= 0", name="ck_questions_vote_count_nonnegative"
-        ),
-        db.CheckConstraint(
-            "answer_count >= 0", name="ck_questions_answer_count_nonnegative"
-        ),
-        db.CheckConstraint(
-            "view_count >= 0", name="ck_questions_view_count_nonnegative"
-        ),
-    )
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     title = db.Column(db.String(300), nullable=False)
@@ -59,10 +48,25 @@ class Question(db.Model):
         nullable=False,
     )
 
+    __table_args__ = (
+        db.CheckConstraint(
+            "vote_count >= 0", name="ck_questions_vote_count_nonnegative"
+        ),
+        db.CheckConstraint(
+            "answer_count >= 0", name="ck_questions_answer_count_nonnegative"
+        ),
+        db.CheckConstraint(
+            "view_count >= 0", name="ck_questions_view_count_nonnegative"
+        ),
+        db.Index("ix_questions_pinned_created", is_pinned.desc(), created_at.desc()),
+        db.Index("ix_questions_pinned_votes", is_pinned.desc(), vote_count.desc()),
+        db.Index("ix_questions_author_created", author_id, created_at.desc()),
+    )
+
     # Relationships
     author = db.relationship("User", backref="questions")
     tags = db.relationship(
-        "Tag", secondary=question_tags, backref="questions", lazy="joined"
+        "Tag", secondary=question_tags, backref="questions", lazy="selectin"
     )
     answers = db.relationship(
         "Answer", backref="question", lazy="dynamic", cascade="all, delete-orphan"

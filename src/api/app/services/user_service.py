@@ -2,6 +2,7 @@ import io
 from datetime import datetime, timezone
 from PIL import Image
 from flask import current_app
+from sqlalchemy import func, select
 from app.extensions import db
 from app.models.user import User
 from app.models.question import Question
@@ -29,13 +30,27 @@ class UserService:
 
     @staticmethod
     def get_user_stats(user_id: str) -> dict:
-        """Get user contribution stats."""
+        """Get user contribution stats in a single SQL round-trip."""
+        row = db.session.execute(
+            select(
+                select(func.count(Question.id))
+                .where(Question.author_id == user_id)
+                .scalar_subquery()
+                .label("question_count"),
+                select(func.count(Answer.id))
+                .where(Answer.author_id == user_id)
+                .scalar_subquery()
+                .label("answer_count"),
+                select(func.count(Answer.id))
+                .where(Answer.author_id == user_id, Answer.is_accepted.is_(True))
+                .scalar_subquery()
+                .label("accepted_count"),
+            )
+        ).one()
         return {
-            "question_count": Question.query.filter_by(author_id=user_id).count(),
-            "answer_count": Answer.query.filter_by(author_id=user_id).count(),
-            "accepted_count": Answer.query.filter_by(
-                author_id=user_id, is_accepted=True
-            ).count(),
+            "question_count": row.question_count or 0,
+            "answer_count": row.answer_count or 0,
+            "accepted_count": row.accepted_count or 0,
             "project_count": 0,  # Not yet implemented
         }
 

@@ -1,5 +1,6 @@
 from typing import Optional
 import mistune
+from sqlalchemy.orm import selectinload
 from app.extensions import db
 from app.models.answer import Answer
 from app.models.question import Question
@@ -130,7 +131,8 @@ class AnswerService:
     def get_answers(question_id: str, page: int = 1, per_page: int = 20):
         """Get paginated answers for a question, accepted first then by votes."""
         return (
-            Answer.query.filter_by(question_id=question_id)
+            Answer.query.options(selectinload(Answer.author))
+            .filter_by(question_id=question_id)
             .order_by(
                 Answer.is_accepted.desc(),
                 Answer.vote_count.desc(),

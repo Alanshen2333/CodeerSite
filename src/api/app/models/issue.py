@@ -81,6 +81,8 @@ class Issue(db.Model):
         db.UniqueConstraint(
             "project_id", "issue_number", name="uq_project_issue_number"
         ),
+        db.Index("ix_issues_project_created", project_id, created_at.desc()),
+        db.Index("ix_issues_project_status", project_id, status),
     )
 
     author = db.relationship(
@@ -90,7 +92,9 @@ class Issue(db.Model):
         "User", foreign_keys=[assignee_id], backref="assigned_issues"
     )
     milestone = db.relationship("Milestone", backref="issues")
-    tags = db.relationship("Tag", secondary=issue_tags, backref="issues", lazy="joined")
+    tags = db.relationship(
+        "Tag", secondary=issue_tags, backref="issues", lazy="selectin"
+    )
     time_entries = db.relationship(
         "TimeEntry",
         backref="issue",

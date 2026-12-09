@@ -2,8 +2,9 @@ import hashlib
 import re
 from typing import Optional
 
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import selectinload
 
 from app.extensions import db
 from app.models.project import Project
@@ -75,16 +76,24 @@ class ProjectService:
     @staticmethod
     def get_project(project_id: str = None, slug: str = None) -> Optional[Project]:
         if project_id:
-            return db.session.get(Project, project_id)
+            return (
+                Project.query.options(selectinload(Project.owner))
+                .filter_by(id=project_id)
+                .first()
+            )
         if slug:
-            return Project.query.filter_by(slug=slug).first()
+            return (
+                Project.query.options(selectinload(Project.owner))
+                .filter_by(slug=slug)
+                .first()
+            )
         return None
 
     @staticmethod
     def get_projects(
         page: int = 1, per_page: int = 20, sort: str = "newest", visibility: str = None
     ):
-        query = Project.query
+        query = Project.query.options(selectinload(Project.owner))
         if visibility:
             query = query.filter_by(visibility=visibility)
 
@@ -106,10 +115,34 @@ class ProjectService:
             .subquery()
         )
         return (
-            Project.query.filter(Project.id.in_(member_project_ids))
+            Project.query.options(selectinload(Project.owner))
+            .filter(Project.id.in_(member_project_ids))
             .order_by(Project.updated_at.desc())
             .paginate(page=page, per_page=per_page, error_out=False)
         )
+
+    @staticmethod
+    def get_projects_counts(
+        project_ids: list[str],
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """批量统计项目的成员数与 Issue 数，避免列表序列化 N+1 查询。"""
+        if not project_ids:
+            return {}, {}
+        from app.models.issue import Issue
+
+        member_rows = (
+            db.session.query(ProjectMember.project_id, func.count(ProjectMember.id))
+            .filter(ProjectMember.project_id.in_(project_ids))
+            .group_by(ProjectMember.project_id)
+            .all()
+        )
+        issue_rows = (
+            db.session.query(Issue.project_id, func.count(Issue.id))
+            .filter(Issue.project_id.in_(project_ids))
+            .group_by(Issue.project_id)
+            .all()
+        )
+        return dict(member_rows), dict(issue_rows)
 
     # -- Members --
     @staticmethod
@@ -161,7 +194,8 @@ class ProjectService:
     @staticmethod
     def get_members(project_id: str):
         return (
-            ProjectMember.query.filter_by(project_id=project_id)
+            ProjectMember.query.options(selectinload(ProjectMember.user))
+            .filter_by(project_id=project_id)
             .order_by(ProjectMember.joined_at.asc())
             .all()
         )

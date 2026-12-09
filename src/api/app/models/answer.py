@@ -5,9 +5,6 @@ from app.extensions import db
 
 class Answer(db.Model):
     __tablename__ = "answers"
-    __table_args__ = (
-        db.CheckConstraint("vote_count >= 0", name="ck_answers_vote_count_nonnegative"),
-    )
 
     id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     question_id = db.Column(
@@ -33,6 +30,17 @@ class Answer(db.Model):
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
         nullable=False,
+    )
+
+    __table_args__ = (
+        db.CheckConstraint("vote_count >= 0", name="ck_answers_vote_count_nonnegative"),
+        db.Index(
+            "ix_answers_question_sort",
+            question_id,
+            is_accepted.desc(),
+            vote_count.desc(),
+            created_at.asc(),
+        ),
     )
 
     # Relationships

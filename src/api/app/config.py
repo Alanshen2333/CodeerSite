@@ -10,6 +10,12 @@ class Config:
         "postgresql+psycopg://codeersite:codeersite_dev@localhost:5432/codeersite",
     )
     SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "20")),
+        "pool_pre_ping": True,
+        "pool_recycle": 1800,
+    }
     JWT_SECRET_KEY = os.getenv(
         "JWT_SECRET_KEY", "jwt-dev-secret-key-change-me-to-32-bytes-min"
     )

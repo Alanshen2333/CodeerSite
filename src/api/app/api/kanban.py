@@ -34,11 +34,11 @@ def list_columns(slug):
     if err:
         return err
 
-    columns = KanbanService.get_columns(project.id)
+    columns_with_cards = KanbanService.get_columns_with_cards(project.id)
     return jsonify(
         columns=[
-            {**c.to_dict(), "cards": [card.to_dict() for card in c.cards]}
-            for c in columns
+            {**c.to_dict(), "cards": [card.to_dict() for card in cards]}
+            for c, cards in columns_with_cards
         ]
     ), 200
 
