@@ -10,13 +10,16 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./init:/docker-entrypoint-initdb.d:ro,Z
+      - ./postgres/postgresql.prod.conf:/etc/postgresql/postgresql.conf:ro,Z
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U codeersite -d codeersite"]
       interval: 10s
       timeout: 5s
       retries: 10
     restart: unless-stopped
-    mem_limit: 320m
+    shm_size: 10g
+    mem_limit: 24g
     security_opt: ["no-new-privileges:true"]
 
   gitea:
@@ -78,9 +81,11 @@ services:
       CORS_ORIGINS: http://${PUBLIC_HOST}:${PUBLIC_PORT}
       MAIL_DRIVER: ${MAIL_DRIVER:-console}
       MAIL_DEFAULT_SENDER: ${MAIL_DEFAULT_SENDER:-noreply@codeer.site}
-    command: ["sh", "-c", "alembic upgrade head && exec gunicorn --bind 0.0.0.0:8000 --workers 1 --threads 4 --timeout 60 --no-control-socket --access-logfile - --error-logfile - src.api.wsgi:app"]
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-20}
+    command: ["sh", "-c", "alembic upgrade head && exec gunicorn --bind 0.0.0.0:8000 --workers ${API_WORKERS:-8} --threads ${API_THREADS:-4} --worker-class gthread --backlog 2048 --timeout 60 --no-control-socket --access-logfile - --error-logfile - src.api.wsgi:app"]
     restart: unless-stopped
-    mem_limit: 320m
+    mem_limit: 4g
     read_only: true
     tmpfs: ["/tmp:size=32m,mode=1777"]
     security_opt: ["no-new-privileges:true"]

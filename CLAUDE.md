@@ -77,6 +77,7 @@ uv run pytest
 - 邮箱验证码存 `email_verification_codes` 表；`email+purpose` 唯一，消费通过原子 UPDATE 保证一次性。
 - JWT 吊销存 `jwt_blocklist` 表，`jti` 为主键。
 - 搜索使用 `search_documents` 表（主路径 ParadeDB `pg_search` BM25 索引 + `chinese_compatible` 分词，标准 PG 下自动降级为 `tsvector + pg_trgm`），索引写入与业务数据同事务；存量数据用 `scripts/reindex_search.py` 回填。详见 `docs/adr/0002-paradedb-bm25-search.md`。
+- PostgreSQL 调优配置分离维护在 `docker/postgres/postgresql.prod.conf`（面向 64GB RAM + NVMe 生产主机）与 `docker/postgres/postgresql.dev.conf`（轻量开发配置），由对应 `docker-compose.*.yml` 挂载启用；参数实测与消融依据见 `docs/benchmarks/2026-12-14-postgres-tuning-benchmark.md`。
 
 ### 数据模型约定
 

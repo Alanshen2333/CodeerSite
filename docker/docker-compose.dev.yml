@@ -13,6 +13,9 @@ services:
       # 首次 pgdata 初始化时执行：创建 Gitea 使用的独立 database。
       # pgdata 已存在的环境下该脚本不会执行，由 scripts/init-gitea.sh 兜底补建。
       - ./init:/docker-entrypoint-initdb.d:ro
+      - ./postgres/postgresql.dev.conf:/etc/postgresql/postgresql.conf:ro
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+    shm_size: 512m
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U codeersite"]
       interval: 5s
