@@ -230,3 +230,68 @@ class TestConcurrentStar:
         with app.app_context():
             p = db.session.get(Project, project_id)
             assert p.star_count == 10
+
+
+class TestConcurrentKanbanMove:
+    def test_concurrent_cross_column_moves_no_deadlock(self, app):
+        """多线程并发跨列反向移动看板卡片，无死锁、无丢卡、位序严格连续。"""
+        from app.models.kanban_card import KanbanCard
+        from app.services.kanban_service import KanbanService
+
+        with app.app_context():
+            owner = User(
+                username="kanbanowner",
+                email="kanbanowner@example.com",
+                password_hash="x",
+                display_name="Kanban Owner",
+            )
+            db.session.add(owner)
+            db.session.commit()
+            project = ProjectService.create_project(
+                owner_id=owner.id, name="并发看板测试"
+            )
+            col1 = KanbanService.create_column(project.id, "Col 1")
+            col2 = KanbanService.create_column(project.id, "Col 2")
+            col3 = KanbanService.create_column(project.id, "Col 3")
+            col_ids = [col1.id, col2.id, col3.id]
+
+            card_ids = []
+            for i in range(8):
+                c = KanbanService.create_card(col_ids[i % 3], f"Card {i}")
+                card_ids.append(c.id)
+            project_id = project.id
+
+        errors = []
+        # 48 次并发跨列/同列移动，构造高密度 AB-BA 反向跨列场景
+        tasks = [
+            (card_ids[i % len(card_ids)], col_ids[(i + 1) % 3], i % 4)
+            for i in range(48)
+        ]
+
+        def move_worker(args):
+            cid, target_col_id, pos = args
+            try:
+                with app.app_context():
+                    card = db.session.get(KanbanCard, cid)
+                    KanbanService.move_card(card, target_col_id, pos)
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                with app.app_context():
+                    db.session.remove()
+
+        with ThreadPoolExecutor(max_workers=12) as executor:
+            futures = [executor.submit(move_worker, t) for t in tasks]
+            for f in as_completed(futures):
+                f.result()
+
+        assert not errors, errors
+
+        with app.app_context():
+            cols_with_cards = KanbanService.get_columns_with_cards(project_id)
+            total_cards = 0
+            for _col, cards in cols_with_cards:
+                positions = [c.position for c in cards]
+                assert positions == list(range(len(cards)))
+                total_cards += len(cards)
+            assert total_cards == 8

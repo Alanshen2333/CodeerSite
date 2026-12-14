@@ -76,7 +76,7 @@ uv run pytest
 - 通知存 `notifications` 表；列表 / 未读计数 / 标记已读 / 90 天清理由 `NotificationService` 提供，`scripts/purge_notifications.py` 可定时清理过期通知。
 - 邮箱验证码存 `email_verification_codes` 表；`email+purpose` 唯一，消费通过原子 UPDATE 保证一次性。
 - JWT 吊销存 `jwt_blocklist` 表，`jti` 为主键。
-- 搜索使用 `search_documents` 表（tsvector + pg_trgm），索引写入与业务数据同事务；存量数据用 `scripts/reindex_search.py` 回填。
+- 搜索使用 `search_documents` 表（主路径 ParadeDB `pg_search` BM25 索引 + `chinese_compatible` 分词，标准 PG 下自动降级为 `tsvector + pg_trgm`），索引写入与业务数据同事务；存量数据用 `scripts/reindex_search.py` 回填。详见 `docs/adr/0002-paradedb-bm25-search.md`。
 
 ### 数据模型约定
 

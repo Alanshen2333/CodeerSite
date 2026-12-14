@@ -58,14 +58,39 @@ class TagService:
 
     @staticmethod
     def update_usage_counts(tag_ids: List[str]):
-        """Recalculate usage_count for given tags based on question_tags."""
+        """批量重算指定标签的 usage_count（单条 GROUP BY + 按 tag_id 升序更新防死锁）。"""
         from app.models.question import question_tags
 
-        for tag_id in tag_ids:
-            count = db.session.query(question_tags).filter_by(tag_id=tag_id).count()
-            tag = db.session.get(Tag, tag_id)
+        unique_ids = sorted(set(tag_ids))
+        if not unique_ids:
+            return
+
+        rows = (
+            db.session.query(
+                question_tags.c.tag_id,
+                db.func.count(question_tags.c.question_id),
+            )
+            .filter(question_tags.c.tag_id.in_(unique_ids))
+            .group_by(question_tags.c.tag_id)
+            .all()
+        )
+        counts = {tid: cnt for tid, cnt in rows}
+        tags_by_id = {
+            t.id: t for t in db.session.query(Tag).filter(Tag.id.in_(unique_ids)).all()
+        }
+        for tid in unique_ids:
+            tag = tags_by_id.get(tid)
             if tag:
-                tag.usage_count = count
+                tag.usage_count = counts.get(tid, 0)
+
+    @staticmethod
+    def adjust_usage_counts(tag_ids: List[str], delta: int) -> None:
+        """按升序原子增减标签 usage_count，避免全量 COUNT 扫描与并发多标签 AB-BA 死锁。"""
+        from app.services.atomic_counter import AtomicCounter
+
+        unique_ids = sorted(set(tag_ids))
+        for tid in unique_ids:
+            AtomicCounter.adjust(Tag, tid, "usage_count", delta)
 
     @classmethod
     def create_tag(

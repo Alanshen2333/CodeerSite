@@ -33,8 +33,8 @@ class QuestionService:
         if tag_ids:
             tags = db.session.query(Tag).filter(Tag.id.in_(tag_ids)).all()
             question.tags = tags
-            # Update usage counts
-            TagService.update_usage_counts(tag_ids)
+            # 原子增量更新标签计数（升序加锁防死锁，免全量 COUNT）
+            TagService.adjust_usage_counts([t.id for t in tags], 1)
 
         QuestionService._index_to_search(question)
         db.session.commit()
@@ -83,7 +83,8 @@ class QuestionService:
         QuestionService._remove_from_search(question)
         db.session.delete(question)
         db.session.flush()
-        TagService.update_usage_counts(tag_ids)
+        if tag_ids:
+            TagService.adjust_usage_counts(tag_ids, -1)
         db.session.commit()
 
     @staticmethod

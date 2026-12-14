@@ -5,7 +5,6 @@ from app.models.user import User
 from app.models.question import Question
 from app.models.answer import Answer
 from app.models.badge import Badge, UserBadge
-from app.services.notification_service import NotificationService
 
 logger = logging.getLogger(__name__)
 
@@ -304,35 +303,67 @@ class BadgeService:
         """检查用户是否解锁了新成就，自动发放徽章并通知。
 
         在提问、回答、采纳、投票等操作后调用。幂等：已发放的成就不会重复发放。
+        通过合并统计查询 + 批量查 Badge + 批量写 Notification 消除写路径 SQL 放大。
         失败时只 log + rollback，不影响主操作。
         """
+        import hashlib
+        from sqlalchemy import text
+        from app.models.notification import Notification
+        from app.services.user_service import UserService
+
         try:
             user = db.session.get(User, user_id)
             if not user:
                 return []
 
-            unlocked = BadgeService.get_user_achievements(user)
+            # 单条标量子查询合并 3 个 COUNT(*)
+            stats = UserService.get_user_stats(user_id)
+            unlocked = BadgeService.get_user_achievements(user, stats=stats)
             if not unlocked:
                 return []
 
-            # 查询用户已有的成就徽章 slug 集合
+            # 仅查 slug 字符串，避免加载完整 UserBadge/Badge 对象图
             existing_keys = {
-                ub.badge.slug
-                for ub in (
-                    UserBadge.query.join(Badge)
-                    .filter(UserBadge.user_id == user_id, Badge.kind == "achievement")
-                    .all()
-                )
+                row[0]
+                for row in db.session.query(Badge.slug)
+                .join(UserBadge, UserBadge.badge_id == Badge.id)
+                .filter(UserBadge.user_id == user_id, Badge.kind == "achievement")
+                .all()
             }
 
-            newly_awarded = []
-            for ach in unlocked:
-                if ach["key"] in existing_keys:
-                    continue
+            missing = [ach for ach in unlocked if ach["key"] not in existing_keys]
+            if not missing:
+                return []
 
-                # 查找或创建成就 Badge 记录（kind=achievement）
-                badge = Badge.query.filter_by(slug=ach["key"]).first()
-                if not badge:
+            # 仅在真正需要发放新徽章时加用户级事务锁，防止并发首次发奖冲突
+            lock_key = int(
+                hashlib.md5(f"badge_award:{user_id}".encode()).hexdigest()[:15], 16
+            )
+            db.session.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": lock_key}
+            )
+
+            # 拿锁后二次确认，确保幂等
+            existing_keys = {
+                row[0]
+                for row in db.session.query(Badge.slug)
+                .join(UserBadge, UserBadge.badge_id == Badge.id)
+                .filter(UserBadge.user_id == user_id, Badge.kind == "achievement")
+                .all()
+            }
+            missing = [ach for ach in unlocked if ach["key"] not in existing_keys]
+            if not missing:
+                return []
+
+            missing_slugs = [ach["key"] for ach in missing]
+            badges_by_slug = {
+                b.slug: b
+                for b in Badge.query.filter(Badge.slug.in_(missing_slugs)).all()
+            }
+
+            new_badges = []
+            for ach in missing:
+                if ach["key"] not in badges_by_slug:
                     badge = Badge(
                         name=ach["name"],
                         slug=ach["key"],
@@ -340,31 +371,39 @@ class BadgeService:
                         kind="achievement",
                     )
                     db.session.add(badge)
-                    db.session.flush()
+                    badges_by_slug[ach["key"]] = badge
+                    new_badges.append(badge)
+            if new_badges:
+                db.session.flush()
 
-                ub = UserBadge(
-                    user_id=user_id,
-                    badge_id=badge.id,
-                    reason=f"自动发放：{ach['condition']}",
+            username = user.username
+            user_badges_to_add = []
+            notifs_to_add = []
+            for ach in missing:
+                badge = badges_by_slug[ach["key"]]
+                user_badges_to_add.append(
+                    UserBadge(
+                        user_id=user_id,
+                        badge_id=badge.id,
+                        reason=f"自动发放：{ach['condition']}",
+                    )
                 )
-                db.session.add(ub)
-                newly_awarded.append(ach)
-
-            if newly_awarded:
-                db.session.commit()
-                username = user.username
-                for ach in newly_awarded:
-                    NotificationService.create(
+                notifs_to_add.append(
+                    Notification(
                         recipient_id=user_id,
-                        type_="achievement_unlocked",
+                        type="achievement_unlocked",
                         title=f"解锁成就：{ach['name']}",
                         body=f"{ach['icon']} {ach['name']}",
                         link=f"/users/{username}",
                         source_type="badge",
                         source_id=ach["key"],
                     )
+                )
 
-            return newly_awarded
+            db.session.add_all(user_badges_to_add)
+            db.session.add_all(notifs_to_add)
+            db.session.commit()
+            return missing
         except Exception:
             db.session.rollback()
             logger.warning(

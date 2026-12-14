@@ -1,7 +1,7 @@
 import logging
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_, literal_column
+from sqlalchemy import func, literal_column, or_, text
 
 from app.extensions import db
 from app.models.search_document import SearchDocument
@@ -13,21 +13,59 @@ logger = logging.getLogger(__name__)
 # plainto_tsquery(varchar, varchar)（varchar→regconfig 非隐式转换）。
 _SIMPLE_CFG = literal_column("'simple'::regconfig")
 
+BM25_INDEX_NAME = "ix_search_documents_bm25"
+
 
 class SearchService:
-    """PostgreSQL 全文搜索 — 替代 MongoDB search_index 集合。
+    """PostgreSQL 全文搜索服务。
 
-    使用 tsvector + pg_trgm 实现混合搜索：
-    - tsvector 支持英文/拼音/混合搜索（setweight 分层：标题 A > 标签 B > 正文 C）
-    - pg_trgm ILIKE 兜底中文子串（tsvector 对中文分词无效，中文命中靠 ILIKE）
+    - 主路径（ParadeDB pg_search 可用）：走 BM25 倒排索引 + chinese_compatible 分词，
+      支持真实 BM25 打分、标题 boost、Segment Pruning 与单查询下推精确计数。
+    - 降级路径（原生 PG 无 pg_search）：回退到 tsvector + pg_trgm ILIKE。
     """
 
     INDEXED_TYPES = ("question", "answer", "issue", "project")
+
+    # 按数据库 URL 缓存 BM25 索引可用状态，避免每次搜索额外查系统表
+    _bm25_available_cache: dict[str, bool] = {}
+
+    @classmethod
+    def reset_bm25_cache(cls) -> None:
+        """清空 BM25 可用性探测缓存（主要用于测试切换 schema 时）。"""
+        cls._bm25_available_cache.clear()
+
+    @classmethod
+    def _has_bm25_index(cls) -> bool:
+        """检查当前数据库是否存在 ParadeDB BM25 搜索索引（结果按连接串缓存）。"""
+        cache_key = str(db.engine.url)
+        cached = cls._bm25_available_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            exists = bool(
+                db.session.execute(
+                    text(
+                        "SELECT 1 FROM pg_indexes "
+                        "WHERE schemaname = 'public' AND indexname = :idx_name"
+                    ),
+                    {"idx_name": BM25_INDEX_NAME},
+                ).scalar()
+            )
+        except Exception:
+            exists = False
+        cls._bm25_available_cache[cache_key] = exists
+        return exists
 
     @staticmethod
     def _escape_ilike(s: str) -> str:
         """转义 ILIKE 通配符 % _ \\，防止用户输入干扰模式匹配。"""
         return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    @staticmethod
+    def _build_search_text(title: str, tags: list[str] | None, body_text: str) -> str:
+        """组合标题、标签与正文供 BM25 跨字段联合检索。"""
+        parts = [p for p in (title or "", " ".join(tags or []), body_text or "") if p]
+        return " ".join(parts)
 
     @staticmethod
     def index_document(
@@ -40,7 +78,6 @@ class SearchService:
         extra: dict | None = None,
     ):
         """索引/更新文档。只 flush 不 commit，由调用方事务统一提交。"""
-        # 查找已有记录
         doc = SearchDocument.query.filter_by(
             doc_id=doc_id, source_type=source_type
         ).first()
@@ -48,30 +85,36 @@ class SearchService:
         if created_at is None:
             created_at = datetime.now(timezone.utc)
 
+        clean_title = title or ""
+        clean_body = body_text or ""
+        clean_tags = tags or []
+        tag_text = " ".join(clean_tags)
+        combined = SearchService._build_search_text(clean_title, clean_tags, clean_body)
+
         if doc:
-            doc.title = title or ""
-            doc.body_text = body_text or ""
-            doc.tags = tags or []
+            doc.title = clean_title
+            doc.body_text = clean_body
+            doc.search_text = combined
+            doc.tags = clean_tags
             doc.extra = extra or {}
             doc.created_at = created_at
         else:
             doc = SearchDocument(
                 doc_id=doc_id,
                 source_type=source_type,
-                title=title or "",
-                body_text=body_text or "",
-                tags=tags or [],
+                title=clean_title,
+                body_text=clean_body,
+                search_text=combined,
+                tags=clean_tags,
                 extra=extra or {},
                 created_at=created_at,
             )
             db.session.add(doc)
 
-        # 构造 tsvector：title(A) || tags(B) || body_text(C)
-        # setweight 第二参数必须为 PostgreSQL "char" 类型，literal_column 避免被绑为 varchar
-        tag_text = " ".join(tags or [])
+        # 保持维护 tsvector（用于原生 PG 降级路径兼容）
         doc.search_vector = (
             func.setweight(
-                func.to_tsvector(_SIMPLE_CFG, func.coalesce(title or "", "")),
+                func.to_tsvector(_SIMPLE_CFG, func.coalesce(clean_title, "")),
                 literal_column("'A'::\"char\""),
             )
             .op("||")(
@@ -82,7 +125,7 @@ class SearchService:
             )
             .op("||")(
                 func.setweight(
-                    func.to_tsvector(_SIMPLE_CFG, func.coalesce(body_text or "", "")),
+                    func.to_tsvector(_SIMPLE_CFG, func.coalesce(clean_body, "")),
                     literal_column("'C'::\"char\""),
                 )
             )
@@ -100,77 +143,139 @@ class SearchService:
             db.session.delete(doc)
             db.session.flush()
 
-    @staticmethod
-    def search(
-        q: str, source_type: str | None = None, page: int = 1, per_page: int = 20
+    @classmethod
+    def _search_bm25(
+        cls, q_clean: str, valid_type: str | None, page: int, per_page: int
     ) -> dict:
-        """全文搜索，返回结构与旧版 MongoDB 实现一致。"""
+        """ParadeDB BM25 搜索主路径：单查询 Top-K + 精确计数下推，零临时盘溢出。"""
+        where_clauses = [
+            "(search_text &&& CAST(:q AS text) OR title &&& (CAST(:q AS text)::pdb.boost(3)))"
+        ]
+        params: dict = {
+            "q": q_clean,
+            "limit": per_page,
+            "offset": (page - 1) * per_page,
+        }
+        if valid_type:
+            where_clauses.append("source_type = :source_type")
+            params["source_type"] = valid_type
+
+        where_sql = " AND ".join(where_clauses)
+
+        rows = db.session.execute(
+            text(
+                f"""
+                SELECT doc_id,
+                       source_type,
+                       title,
+                       left(body_text, 200) AS body_text,
+                       tags,
+                       created_at,
+                       extra,
+                       count(*) OVER() AS _total
+                FROM search_documents
+                WHERE {where_sql}
+                ORDER BY pdb.score(id) DESC, created_at DESC
+                LIMIT :limit OFFSET :offset
+                """
+            ),
+            params,
+        ).mappings().all()
+
+        if rows:
+            total = int(rows[0]["_total"])
+        elif page > 1:
+            total = int(
+                db.session.execute(
+                    text(f"SELECT count(*) FROM search_documents WHERE {where_sql}"),
+                    params,
+                ).scalar()
+                or 0
+            )
+        else:
+            total = 0
+
+        items = [
+            {
+                "doc_id": r["doc_id"],
+                "source_type": r["source_type"],
+                "title": r["title"],
+                "body_text": r["body_text"] or "",
+                "tags": r["tags"] or [],
+                "created_at": r["created_at"].isoformat() if r["created_at"] else None,
+                "extra": r["extra"] or {},
+            }
+            for r in rows
+        ]
+        pages = (total + per_page - 1) // per_page
+        return {"items": items, "total": total, "page": page, "pages": pages}
+
+    @classmethod
+    def _search_fallback(
+        cls, q_clean: str | None, valid_type: str | None, page: int, per_page: int
+    ) -> dict:
+        """标准 PostgreSQL 降级路径或无关键词最新文档浏览路径。"""
+        base_query = db.session.query(SearchDocument)
+        if valid_type:
+            base_query = base_query.filter(SearchDocument.source_type == valid_type)
+
+        if q_clean:
+            escaped = cls._escape_ilike(q_clean)
+            tsq = func.plainto_tsquery(_SIMPLE_CFG, q_clean)
+            condition = or_(
+                SearchDocument.search_vector.op("@@")(tsq),
+                SearchDocument.title.ilike(f"%{escaped}%", escape="\\"),
+                SearchDocument.body_text.ilike(f"%{escaped}%", escape="\\"),
+            )
+            base_query = base_query.filter(condition)
+            ordered_query = base_query.order_by(
+                (
+                    func.ts_rank_cd(SearchDocument.search_vector, tsq)
+                    + func.similarity(SearchDocument.title, q_clean) * 0.3
+                ).desc(),
+                SearchDocument.created_at.desc(),
+            )
+        else:
+            ordered_query = base_query.order_by(SearchDocument.created_at.desc())
+
+        rows = (
+            ordered_query.offset((page - 1) * per_page)
+            .limit(per_page)
+            .all()
+        )
+        total = base_query.count()
+
+        items = [
+            {
+                "doc_id": d.doc_id,
+                "source_type": d.source_type,
+                "title": d.title,
+                "body_text": (d.body_text or "")[:200],
+                "tags": d.tags or [],
+                "created_at": d.created_at.isoformat() if d.created_at else None,
+                "extra": d.extra or {},
+            }
+            for d in rows
+        ]
+        pages = (total + per_page - 1) // per_page
+        return {"items": items, "total": total, "page": page, "pages": pages}
+
+    @classmethod
+    def search(
+        cls, q: str, source_type: str | None = None, page: int = 1, per_page: int = 20
+    ) -> dict:
+        """全文搜索，返回结构保持 100% API 兼容。"""
         empty = {"items": [], "total": 0, "page": page, "pages": 0}
 
         try:
-            base_query = db.session.query(SearchDocument)
-
-            # source_type 筛选（仅限已知类型，非法值忽略）
-            if source_type and source_type in SearchService.INDEXED_TYPES:
-                base_query = base_query.filter(
-                    SearchDocument.source_type == source_type
-                )
-
-            if q:
-                q_clean = q.strip()
-                escaped = SearchService._escape_ilike(q_clean)
-                tsq = func.plainto_tsquery(_SIMPLE_CFG, q_clean)
-
-                # 匹配条件：tsvector 全文搜索 OR ILIKE 中文子串兜底
-                condition = or_(
-                    SearchDocument.search_vector.op("@@")(tsq),
-                    SearchDocument.title.ilike(f"%{escaped}%", escape="\\"),
-                    SearchDocument.body_text.ilike(f"%{escaped}%", escape="\\"),
-                )
-                base_query = base_query.filter(condition)
-
-                # 排序：ts_rank_cd + similarity * 0.3 DESC（让纯中文命中也有相关度），再 created_at DESC
-                ordered_query = base_query.order_by(
-                    (
-                        func.ts_rank_cd(SearchDocument.search_vector, tsq)
-                        + func.similarity(SearchDocument.title, q_clean) * 0.3
-                    ).desc(),
-                    SearchDocument.created_at.desc(),
-                )
-            else:
-                # 无关键词：按创建时间倒序
-                ordered_query = base_query.order_by(SearchDocument.created_at.desc())
-
-            # 单查询窗口函数同时获取当前页行与精确总数，避免全表过滤与打分执行两次
-            rows_with_total = (
-                ordered_query.add_columns(func.count().over().label("_total"))
-                .offset((page - 1) * per_page)
-                .limit(per_page)
-                .all()
+            valid_type = (
+                source_type if source_type and source_type in cls.INDEXED_TYPES else None
             )
-            rows = [r[0] for r in rows_with_total]
-            if rows_with_total:
-                total = rows_with_total[0][1]
-            elif page > 1:
-                # 越界页无行返回时，仅对无排序条件的过滤查询补查总数
-                total = base_query.count()
-            else:
-                total = 0
+            q_clean = q.strip() if q else ""
 
-            items = [
-                {
-                    "doc_id": d.doc_id,
-                    "source_type": d.source_type,
-                    "title": d.title,
-                    "body_text": (d.body_text or "")[:200],
-                    "tags": d.tags or [],
-                    "created_at": d.created_at.isoformat() if d.created_at else None,
-                    "extra": d.extra or {},
-                }
-                for d in rows
-            ]
-            pages = (total + per_page - 1) // per_page
-            return {"items": items, "total": total, "page": page, "pages": pages}
+            if q_clean and cls._has_bm25_index():
+                return cls._search_bm25(q_clean, valid_type, page, per_page)
+            return cls._search_fallback(q_clean or None, valid_type, page, per_page)
         except Exception:
             logger.exception("Search error")
             return empty

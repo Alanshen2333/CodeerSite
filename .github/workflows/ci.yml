@@ -12,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: paradedb/paradedb:0.28.0-pg16
         env:
           POSTGRES_USER: codeersite
           POSTGRES_PASSWORD: codeersite_dev

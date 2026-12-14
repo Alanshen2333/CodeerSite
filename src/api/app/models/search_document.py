@@ -7,11 +7,11 @@ from app.extensions import db
 
 
 class SearchDocument(db.Model):
-    """全文搜索文档表 — 替代 MongoDB search_index 集合。
+    """全文搜索文档表 — 基于 PostgreSQL + ParadeDB (pg_search) BM25 索引。
 
     字段与业务实体分离，索引写入与业务数据在同一 PG 事务中。
-    search_vector 为 tsvector，配合 GIN 索引实现英文/拼音/混合搜索；
-    中文子串搜索依赖 pg_trgm 的 GIN 索引（ILIKE + gin_trgm_ops）。
+    - 主路径（ParadeDB pg_search 可用）：search_text / title 走 BM25 索引 + chinese_compatible 分词
+    - 降级路径（标准 PG 无 pg_search 时）：search_vector (tsvector) + pg_trgm ILIKE
     """
 
     __tablename__ = "search_documents"
@@ -21,6 +21,7 @@ class SearchDocument(db.Model):
     source_type = db.Column(db.String(20), nullable=False)
     title = db.Column(db.String(500), default="", nullable=False)
     body_text = db.Column(db.Text, default="", nullable=False)
+    search_text = db.Column(db.Text, default="", nullable=False)
     tags = db.Column(db.JSON, default=list, nullable=False)
     extra = db.Column(db.JSON, default=dict, nullable=False)
     search_vector = db.Column(TSVECTOR, nullable=True)

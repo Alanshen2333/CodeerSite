@@ -40,11 +40,36 @@ def app():
     _ensure_test_database(uri)
 
     with app.app_context():
+        from app.services.search_service import SearchService
+
         db.drop_all()
-        # 创建 pg_trgm 扩展（用于 search_documents 的 GIN trgm 索引）
+        # 创建 pg_trgm 扩展（用于 search_documents 的降级 GIN trgm 索引）
         db.session.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
+        has_pg_search = db.session.execute(
+            text("SELECT 1 FROM pg_available_extensions WHERE name = 'pg_search'")
+        ).scalar()
+        if has_pg_search:
+            db.session.execute(text("CREATE EXTENSION IF NOT EXISTS pg_search"))
         db.session.commit()
         db.create_all()
+        if has_pg_search:
+            db.session.execute(
+                text(
+                    """
+                    CREATE INDEX IF NOT EXISTS ix_search_documents_bm25
+                    ON search_documents
+                    USING bm25 (
+                        id,
+                        (source_type::pdb.literal),
+                        (title::pdb.chinese_compatible),
+                        (search_text::pdb.chinese_compatible),
+                        created_at
+                    )
+                    """
+                )
+            )
+            db.session.commit()
+        SearchService.reset_bm25_cache()
         yield app
         db.session.remove()
         db.drop_all()
